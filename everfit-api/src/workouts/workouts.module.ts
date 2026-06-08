@@ -1,20 +1,26 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
+import { UnitsModule } from '../units/units.module';
+import { WorkoutsController } from './workouts.controller';
+import { WorkoutsService } from './workouts.service';
 import {
   WorkoutEntry,
   WorkoutEntrySchema,
 } from './schemas/workout-entry.schema';
 
 /**
- * Workouts feature (Phases 2-5). Phase 2 registers the WorkoutEntry schema with
- * Mongoose. Controller, service and the Log/History/PR endpoints arrive in their
- * respective phases.
+ * Workouts feature. Phase 3 adds the Log endpoint (POST /workouts). History (P4)
+ * and PRs (P5) extend the controller/service. UnitsModule provides the converter
+ * used to normalize weights to kg on write.
  */
 @Module({
   imports: [
     MongooseModule.forFeature([
       { name: WorkoutEntry.name, schema: WorkoutEntrySchema },
     ]),
+    UnitsModule,
   ],
+  controllers: [WorkoutsController],
+  providers: [WorkoutsService],
 })
 export class WorkoutsModule {}
