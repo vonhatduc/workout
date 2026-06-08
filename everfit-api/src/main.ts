@@ -1,12 +1,35 @@
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // bufferLogs holds early logs until the pino logger is attached below, so
+  // even bootstrap messages go through the structured logger.
+  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  app.useLogger(app.get(Logger));
 
-  // The global ValidationPipe is registered as an APP_PIPE provider in AppModule
-  // so it applies consistently in both runtime and tests.
+  // Close Nest (and the Mongoose connection) cleanly on SIGTERM/SIGINT.
+  app.enableShutdownHooks();
+
+  // The global ValidationPipe + exception filter are registered as APP_PIPE /
+  // APP_FILTER providers in AppModule so they apply consistently in tests too.
+
+  // OpenAPI docs at /docs. DTO schemas are inferred via the @nestjs/swagger
+  // CLI plugin (see nest-cli.json), so no manual @ApiProperty is needed.
+  const swaggerConfig = new DocumentBuilder()
+    .setTitle('Everfit Workout Logging API')
+    .setDescription(
+      'Log workouts, browse history, and compute personal records.',
+    )
+    .setVersion('1.0')
+    .build();
+  SwaggerModule.setup(
+    'docs',
+    app,
+    SwaggerModule.createDocument(app, swaggerConfig),
+  );
 
   const config = app.get(ConfigService);
   const port = config.get<number>('port') ?? 3000;
