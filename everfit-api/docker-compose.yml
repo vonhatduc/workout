@@ -1,0 +1,41 @@
+# Develop and run the API inside containers.
+#   docker compose up --build   -> builds the `development` target and serves :3000
+# Editing files under ./src hot-reloads via `npm run start:dev`.
+services:
+  app:
+    build:
+      context: .
+      target: development
+    container_name: everfit-api
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      # MONGODB_URI: mongodb://mongo:27017/everfit   # TODO Phase 2
+    ports:
+      - '3000:3000'
+    # Bind-mount source for hot reload. node_modules stays from the image because
+    # only ./src and ./test are mounted (not the whole context).
+    volumes:
+      - ./src:/usr/src/app/src
+      - ./test:/usr/src/app/test
+    command: npm run start:dev
+    # depends_on:                # TODO Phase 2 — wait for the db
+    #   mongo:
+    #     condition: service_started
+
+  # ----------------------------------------------------------------------------
+  # TODO Phase 2 — MongoDB service. Uncomment, then point MONGODB_URI (above) at
+  # the `mongo` host. The named volume persists data across `compose down`.
+  # ----------------------------------------------------------------------------
+  # mongo:
+  #   image: mongo:7
+  #   container_name: everfit-mongo
+  #   ports:
+  #     - '27017:27017'
+  #   volumes:
+  #     - mongo-data:/data/db
+
+# volumes:
+#   mongo-data:                  # TODO Phase 2 — named volume so data survives restarts

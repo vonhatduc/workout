@@ -1,0 +1,16 @@
+# Root-level ignores. The app has its own everfit-api/.gitignore.
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editor
+.idea/
+*.swp
+
+# Safety net (app dir already ignores these)
+**/node_modules
+**/dist
+**/.env
+Everfit_Test for Backend Engineer.pdf
+DIRECTOR_GUIDE.md

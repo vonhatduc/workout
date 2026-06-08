@@ -1,0 +1,2 @@
+# Cross-cutting concerns shared across feature modules.
+# Phase 4: shared pagination DTO. Phase 6: global exception filter + error envelope.
