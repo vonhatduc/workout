@@ -173,6 +173,22 @@ describe('Workouts — GET /workouts/history (e2e)', () => {
     });
   });
 
+  describe('user isolation', () => {
+    it('returns only the requesting user’s entries, never another user’s', async () => {
+      await post([entry('Bench Press', '2026-06-01T00:00:00.000Z')], USER_ID);
+      await post([entry('Squat', '2026-06-01T00:00:00.000Z')], OTHER_USER);
+
+      const res = await history({ userId: USER_ID }).expect(200);
+      expect(res.body.items.map((i: any) => i.exerciseName)).toEqual([
+        'Bench Press',
+      ]);
+      // OTHER_USER's Squat must not leak into A's history.
+      expect(
+        res.body.items.some((i: any) => i.exerciseName === 'Squat'),
+      ).toBe(false);
+    });
+  });
+
   describe('empty result + validation', () => {
     it('returns 200 with a message when nothing matches', async () => {
       const res = await history({ userId: OTHER_USER }).expect(200);

@@ -9,6 +9,7 @@ import { AppModule } from './../src/app.module';
 import { WorkoutEntry } from './../src/workouts/schemas/workout-entry.schema';
 
 const USER_ID = '665f1f77bcf86cd799439011';
+const OTHER_USER = '665f1f77bcf86cd7994390ff';
 
 describe('Workouts — GET /workouts/prs (e2e)', () => {
   let app: INestApplication<App>;
@@ -150,6 +151,63 @@ describe('Workouts — GET /workouts/prs (e2e)', () => {
         highestVolume: 50, // 500 - 450
         bestOneRepMax: 11.67, // 116.67 - 105
       });
+    });
+  });
+
+  describe('multi-set entry — PRs unwind sets within a single entry', () => {
+    it('picks the right set across sets logged in one entry, not per-entry', async () => {
+      await post([
+        {
+          exerciseName: 'Bench Press',
+          date: '2026-06-05T00:00:00.000Z',
+          sets: [
+            { reps: 5, weight: 100, unit: 'kg' }, // 1RM 116.67, vol 500
+            { reps: 3, weight: 110, unit: 'kg' }, // heaviest 110, 1RM 121 (max)
+            { reps: 10, weight: 90, unit: 'kg' }, // vol 900 (max)
+          ],
+        },
+      ]);
+      const res = await prs({
+        userId: USER_ID,
+        exercise: 'Bench Press',
+      }).expect(200);
+
+      expect(res.body.current.heaviestSet).toMatchObject({
+        weight: 110,
+        reps: 3,
+      });
+      expect(res.body.current.highestVolumeSet).toMatchObject({
+        volume: 900,
+        weight: 90,
+        reps: 10,
+      });
+      // 110 × (1 + 3/30) = 121 — the best 1RM is the 3×110 set, not the heaviest-volume one.
+      expect(res.body.current.bestOneRepMax).toMatchObject({
+        oneRepMax: 121,
+        weight: 110,
+        reps: 3,
+      });
+    });
+  });
+
+  describe('user isolation', () => {
+    it('never counts another user’s lifts in the PRs', async () => {
+      await post([bench('2026-06-05T00:00:00.000Z', 5, 100)]); // USER_ID: 100 kg
+      // OTHER_USER logs a heavier lift on the same exercise + date.
+      await request(app.getHttpServer())
+        .post('/workouts')
+        .send({
+          userId: OTHER_USER,
+          entries: [bench('2026-06-05T00:00:00.000Z', 5, 200)],
+        })
+        .expect(201);
+
+      const res = await prs({
+        userId: USER_ID,
+        exercise: 'Bench Press',
+      }).expect(200);
+      // Must be A's 100 kg, not B's 200 kg.
+      expect(res.body.current.heaviestSet.weight).toBe(100);
     });
   });
 
