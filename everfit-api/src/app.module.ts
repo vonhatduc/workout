@@ -1,9 +1,10 @@
 import { Module, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { APP_PIPE } from '@nestjs/core';
+import { APP_FILTER, APP_PIPE } from '@nestjs/core';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { ConfigModule } from './config/config.module';
 import { UnitsModule } from './units/units.module';
 import { ExercisesModule } from './exercises/exercises.module';
@@ -36,6 +37,12 @@ import { WorkoutsModule } from './workouts/workouts.module';
         forbidNonWhitelisted: true,
         transform: true,
       }),
+    },
+    // Render every failure as one structured error shape. Global provider (not
+    // main.ts) so it also applies when tests boot AppModule.
+    {
+      provide: APP_FILTER,
+      useClass: AllExceptionsFilter,
     },
   ],
 })
