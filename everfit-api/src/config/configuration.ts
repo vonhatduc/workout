@@ -9,10 +9,13 @@
 export interface AppConfig {
   nodeEnv: string;
   port: number;
-  // mongoUri: string;  // TODO Phase 2 — wired with @nestjs/mongoose
+  mongoUri: string;
 }
 
 export default (): AppConfig => ({
   nodeEnv: process.env.NODE_ENV ?? 'development',
   port: parseInt(process.env.PORT ?? '3000', 10),
+  // Default to local Mongo so dev works with zero setup; compose overrides this
+  // to point at the `mongo` service host.
+  mongoUri: process.env.MONGODB_URI ?? 'mongodb://localhost:27017/everfit',
 });

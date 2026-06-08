@@ -1,6 +1,10 @@
 # Develop and run the API inside containers.
-#   docker compose up --build   -> builds the `development` target and serves :3000
+#   docker compose up --build   -> builds the `development` target, starts app + mongo
 # Editing files under ./src hot-reloads via `npm run start:dev`.
+#
+# Note: for day-to-day dev we run the app on the host against a LOCAL MongoDB
+# (.env -> mongodb://localhost:27017). This compose file is the full containerized
+# path: it brings its own `mongo` service and overrides MONGODB_URI accordingly.
 services:
   app:
     build:
@@ -12,7 +16,9 @@ services:
     environment:
       NODE_ENV: development
       PORT: 3000
-      # MONGODB_URI: mongodb://mongo:27017/everfit   # TODO Phase 2
+      # Inside the compose network the DB is reachable at the `mongo` service host
+      # (overrides the localhost value from .env).
+      MONGODB_URI: mongodb://mongo:27017/everfit
     ports:
       - '3000:3000'
     # Bind-mount source for hot reload. node_modules stays from the image because
@@ -21,21 +27,17 @@ services:
       - ./src:/usr/src/app/src
       - ./test:/usr/src/app/test
     command: npm run start:dev
-    # depends_on:                # TODO Phase 2 — wait for the db
-    #   mongo:
-    #     condition: service_started
+    depends_on:
+      mongo:
+        condition: service_started
 
-  # ----------------------------------------------------------------------------
-  # TODO Phase 2 — MongoDB service. Uncomment, then point MONGODB_URI (above) at
-  # the `mongo` host. The named volume persists data across `compose down`.
-  # ----------------------------------------------------------------------------
-  # mongo:
-  #   image: mongo:7
-  #   container_name: everfit-mongo
-  #   ports:
-  #     - '27017:27017'
-  #   volumes:
-  #     - mongo-data:/data/db
+  mongo:
+    image: mongo:7
+    container_name: everfit-mongo
+    ports:
+      - '27017:27017'
+    volumes:
+      - mongo-data:/data/db # named volume so data survives `compose down`
 
-# volumes:
-#   mongo-data:                  # TODO Phase 2 — named volume so data survives restarts
+volumes:
+  mongo-data:

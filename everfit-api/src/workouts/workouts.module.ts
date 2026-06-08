@@ -1,9 +1,20 @@
 import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import {
+  WorkoutEntry,
+  WorkoutEntrySchema,
+} from './schemas/workout-entry.schema';
 
 /**
- * Workouts feature (Phases 2-5): the Mongoose schema, plus the three endpoints —
- * Log (POST /workouts), History (GET), and PRs (GET). Controller, service and
- * schema arrive in their respective phases. Empty for now to lock in the layout.
+ * Workouts feature (Phases 2-5). Phase 2 registers the WorkoutEntry schema with
+ * Mongoose. Controller, service and the Log/History/PR endpoints arrive in their
+ * respective phases.
  */
-@Module({})
+@Module({
+  imports: [
+    MongooseModule.forFeature([
+      { name: WorkoutEntry.name, schema: WorkoutEntrySchema },
+    ]),
+  ],
+})
 export class WorkoutsModule {}
