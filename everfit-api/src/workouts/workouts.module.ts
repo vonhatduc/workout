@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { UnitsModule } from '../units/units.module';
+import { ExercisesModule } from '../exercises/exercises.module';
 import { WorkoutsController } from './workouts.controller';
 import { WorkoutsService } from './workouts.service';
 import {
@@ -19,6 +20,7 @@ import {
       { name: WorkoutEntry.name, schema: WorkoutEntrySchema },
     ]),
     UnitsModule,
+    ExercisesModule,
   ],
   controllers: [WorkoutsController],
   providers: [WorkoutsService],

@@ -1,9 +1,12 @@
 import { Module } from '@nestjs/common';
+import { ExercisesService } from './exercises.service';
 
 /**
- * Exercise / muscle-group resolution (Phase 4): resolves an exercise to its
- * muscle group via a config map, kept out of the stored data so a config change
- * never leaves entries stale. Empty for now — established to lock in the layout.
+ * Exercise / muscle-group resolution. Resolves an exercise's muscle group via a
+ * config map (config/muscle-groups.config.ts), used by history filtering (Phase 4).
  */
-@Module({})
+@Module({
+  providers: [ExercisesService],
+  exports: [ExercisesService],
+})
 export class ExercisesModule {}

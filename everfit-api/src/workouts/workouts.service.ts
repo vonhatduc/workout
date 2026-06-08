@@ -1,9 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Model, QueryFilter, Types } from 'mongoose';
 import { UnitsService } from '../units/units.service';
+import { ExercisesService } from '../exercises/exercises.service';
+import { escapeRegex } from '../common/escape-regex.util';
+import { decodeCursor, encodeCursor } from '../common/cursor.util';
 import { CreateWorkoutsDto } from './dto/create-workouts.dto';
 import { CreateWorkoutEntryDto } from './dto/create-workout-entry.dto';
+import { HistoryQueryDto } from './dto/history-query.dto';
 import {
   WorkoutEntry,
   WorkoutEntryDocument,
@@ -33,12 +37,22 @@ export interface CreateWorkoutsResult {
   entries: Record<string, unknown>[];
 }
 
+export interface HistoryResult {
+  items: Record<string, unknown>[];
+  count: number;
+  nextCursor: string | null;
+  message?: string;
+}
+
+const DEFAULT_HISTORY_LIMIT = 20;
+
 @Injectable()
 export class WorkoutsService {
   constructor(
     @InjectModel(WorkoutEntry.name)
     private readonly model: Model<WorkoutEntryDocument>,
     private readonly units: UnitsService,
+    private readonly exercises: ExercisesService,
   ) {}
 
   async create(dto: CreateWorkoutsDto): Promise<CreateWorkoutsResult> {
@@ -81,6 +95,105 @@ export class WorkoutsService {
         deduplicated: r.deduplicated,
       })),
     };
+  }
+
+  /**
+   * Browse a user's entries, newest first, with filters + keyset pagination.
+   * Sort {date:-1, _id:-1} with an _id tie-breaker so same-day entries never
+   * skip/dupe across pages.
+   */
+  async findHistory(query: HistoryQueryDto): Promise<HistoryResult> {
+    const limit = query.limit ?? DEFAULT_HISTORY_LIMIT;
+
+    const base: QueryFilter<WorkoutEntryDocument> = {
+      userId: new Types.ObjectId(query.userId),
+    };
+
+    if (query.from || query.to) {
+      const range: { $gte?: Date; $lte?: Date } = {};
+      if (query.from) range.$gte = query.from;
+      if (query.to) range.$lte = query.to;
+      base.date = range;
+    }
+
+    const extra: QueryFilter<WorkoutEntryDocument>[] = [];
+
+    // Exercise: anchored (prefix) + escaped -> index-friendly and injection-safe.
+    if (query.exercise) {
+      extra.push({
+        exerciseNameLower: {
+          $regex: '^' + escapeRegex(query.exercise.toLowerCase()),
+        },
+      });
+    }
+
+    // Muscle group: resolved live from the config map (never denormalized).
+    if (query.muscleGroup) {
+      extra.push({
+        exerciseNameLower: {
+          $in: this.exercises.getExercisesForMuscleGroup(query.muscleGroup),
+        },
+      });
+    }
+
+    // Keyset cursor: everything strictly "after" the last item in sort order.
+    if (query.cursor) {
+      const cur = decodeCursor(query.cursor);
+      extra.push({
+        $or: [
+          { date: { $lt: cur.date } },
+          { date: cur.date, _id: { $lt: cur.id } },
+        ],
+      });
+    }
+
+    const filter: QueryFilter<WorkoutEntryDocument> =
+      extra.length > 0 ? { $and: [base, ...extra] } : base;
+
+    // Fetch one extra to detect whether another page exists.
+    const docs = await this.model
+      .find(filter)
+      .sort({ date: -1, _id: -1 })
+      .limit(limit + 1)
+      .exec();
+
+    const hasMore = docs.length > limit;
+    const items = hasMore ? docs.slice(0, limit) : docs;
+
+    if (items.length === 0) {
+      return {
+        items: [],
+        count: 0,
+        nextCursor: null,
+        message: 'No workouts found for the given filters.',
+      };
+    }
+
+    const last = items[items.length - 1];
+    const nextCursor = hasMore ? encodeCursor(last.date, last._id) : null;
+
+    return {
+      items: items.map((doc) => this.toHistoryItem(doc, query.unit)),
+      count: items.length,
+      nextCursor,
+    };
+  }
+
+  /** Serialize an entry, converting each set's weight to `unit` if requested. */
+  private toHistoryItem(
+    doc: WorkoutEntryDocument,
+    unit?: string,
+  ): Record<string, unknown> {
+    const obj = doc.toJSON() as unknown as Record<string, unknown>;
+    if (unit) {
+      const sets = obj.sets as { weightKg: number }[];
+      obj.sets = sets.map((s) => ({
+        ...s,
+        weight: this.units.fromKg(s.weightKg, unit),
+        unit,
+      }));
+    }
+    return obj;
   }
 
   /** Normalize one entry: trim/lowercase name and convert every set's weight to kg. */

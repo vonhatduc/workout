@@ -1,5 +1,6 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query } from '@nestjs/common';
 import { CreateWorkoutsDto } from './dto/create-workouts.dto';
+import { HistoryQueryDto } from './dto/history-query.dto';
 import { WorkoutsService } from './workouts.service';
 
 @Controller('workouts')
@@ -10,5 +11,11 @@ export class WorkoutsController {
   @Post()
   create(@Body() dto: CreateWorkoutsDto) {
     return this.workouts.create(dto);
+  }
+
+  /** Browse a user's history with filters, unit conversion, and cursor pagination. */
+  @Get('history')
+  history(@Query() query: HistoryQueryDto) {
+    return this.workouts.findHistory(query);
   }
 }

@@ -68,6 +68,10 @@ WorkoutEntrySchema.index({ userId: 1, date: -1 });
 //    NORMALIZED name + date so one index serves "this user's Bench Press over time".
 WorkoutEntrySchema.index({ userId: 1, exerciseNameLower: 1, date: -1 });
 
+// 2b) Cursor pagination: serves sort { date: -1, _id: -1 } with the _id tie-breaker,
+//     so same-day entries page without skips/dupes.
+WorkoutEntrySchema.index({ userId: 1, date: -1, _id: -1 });
+
 // 3) Idempotency: at most one entry per (user, key). PARTIAL so entries without a
 //    key are exempt (a missing key must not collapse rows into one). Phase 3 relies on this.
 WorkoutEntrySchema.index(
