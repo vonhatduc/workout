@@ -5,9 +5,12 @@ import { UnitsService } from '../units/units.service';
 import { ExercisesService } from '../exercises/exercises.service';
 import { escapeRegex } from '../common/escape-regex.util';
 import { decodeCursor, encodeCursor } from '../common/cursor.util';
+import { epleyOneRepMax } from '../common/one-rep-max.util';
+import { WEIGHT_DECIMAL_PLACES } from '../config/units.config';
 import { CreateWorkoutsDto } from './dto/create-workouts.dto';
 import { CreateWorkoutEntryDto } from './dto/create-workout-entry.dto';
 import { HistoryQueryDto } from './dto/history-query.dto';
+import { PrsQueryDto } from './dto/prs-query.dto';
 import {
   WorkoutEntry,
   WorkoutEntryDocument,
@@ -44,7 +47,54 @@ export interface HistoryResult {
   message?: string;
 }
 
+/** One unwound set with its parent entry date, as returned by the PR aggregation. */
+interface PrRow {
+  date: Date;
+  sets: { reps: number; weight: number; unit: string; weightKg: number };
+}
+
+interface HeaviestPr {
+  weight: number;
+  reps: number;
+  unit: string;
+  date: Date;
+}
+interface VolumePr extends HeaviestPr {
+  volume: number;
+}
+interface OneRepMaxPr extends HeaviestPr {
+  oneRepMax: number;
+}
+interface PrRange {
+  from: Date;
+  to: Date;
+}
+interface PrPeriod {
+  range: PrRange | null;
+  heaviestSet: HeaviestPr | null;
+  highestVolumeSet: VolumePr | null;
+  bestOneRepMax: OneRepMaxPr | null;
+}
+interface PrDeltas {
+  heaviestWeight: number;
+  highestVolume: number;
+  bestOneRepMax: number;
+}
+export interface PersonalRecordsResult {
+  userId: string;
+  exercise: string;
+  unit: string;
+  current: PrPeriod;
+  previous?: PrPeriod;
+  deltas?: PrDeltas | null;
+  message?: string;
+}
+
 const DEFAULT_HISTORY_LIMIT = 20;
+
+const ROUND_FACTOR = 10 ** WEIGHT_DECIMAL_PLACES;
+const round2 = (n: number): number =>
+  Math.round(n * ROUND_FACTOR) / ROUND_FACTOR;
 
 @Injectable()
 export class WorkoutsService {
@@ -194,6 +244,182 @@ export class WorkoutsService {
       }));
     }
     return obj;
+  }
+
+  /**
+   * Personal records for a user + exercise: heaviest set, highest-volume set, and
+   * best Epley 1RM — each with the date achieved. Optionally compares the given
+   * range against the immediately preceding window of equal length.
+   */
+  async getPersonalRecords(query: PrsQueryDto): Promise<PersonalRecordsResult> {
+    const unit = query.unit ?? 'kg';
+    const userId = new Types.ObjectId(query.userId);
+    const exerciseNameLower = query.exercise.trim().toLowerCase();
+
+    const currentMatch: Record<string, unknown> = { userId, exerciseNameLower };
+    if (query.from || query.to) {
+      const range: { $gte?: Date; $lte?: Date } = {};
+      if (query.from) range.$gte = query.from;
+      if (query.to) range.$lte = query.to;
+      currentMatch.date = range;
+    }
+
+    const current = this.shapePeriod(
+      await this.computePRs(currentMatch),
+      unit,
+      query.from && query.to ? { from: query.from, to: query.to } : null,
+    );
+
+    const result: PersonalRecordsResult = {
+      userId: query.userId,
+      exercise: query.exercise.trim(),
+      unit,
+      current,
+    };
+
+    if (!current.heaviestSet) {
+      result.message = 'No personal records for the given filters.';
+    }
+
+    // Comparison: only when a full window is given.
+    if (query.from && query.to) {
+      const span = query.to.getTime() - query.from.getTime();
+      const prevFrom = new Date(query.from.getTime() - span);
+      const previous = this.shapePeriod(
+        await this.computePRs({
+          userId,
+          exerciseNameLower,
+          date: { $gte: prevFrom, $lt: query.from },
+        }),
+        unit,
+        { from: prevFrom, to: query.from },
+      );
+      result.previous = previous;
+      result.deltas = this.computeDeltas(current, previous);
+    }
+
+    return result;
+  }
+
+  /** Run the $facet aggregation; returns the top set per metric (or null). */
+  private async computePRs(match: Record<string, unknown>): Promise<{
+    heaviest: PrRow | null;
+    volume: PrRow | null;
+    oneRepMax: PrRow | null;
+  }> {
+    const [res] = await this.model.aggregate<{
+      heaviest: PrRow[];
+      volume: PrRow[];
+      oneRepMax: PrRow[];
+    }>([
+      { $match: match },
+      { $unwind: '$sets' },
+      {
+        $addFields: {
+          _w: '$sets.weightKg',
+          _vol: { $multiply: ['$sets.reps', '$sets.weightKg'] },
+          _orm: {
+            $multiply: [
+              '$sets.weightKg',
+              { $add: [1, { $divide: ['$sets.reps', 30] }] },
+            ],
+          },
+        },
+      },
+      {
+        // One branch per metric. Sort metric desc, then earliest date, then _id
+        // for a deterministic, "first achieved" winner.
+        $facet: {
+          heaviest: [{ $sort: { _w: -1, date: 1, _id: 1 } }, { $limit: 1 }],
+          volume: [{ $sort: { _vol: -1, date: 1, _id: 1 } }, { $limit: 1 }],
+          oneRepMax: [{ $sort: { _orm: -1, date: 1, _id: 1 } }, { $limit: 1 }],
+        },
+      },
+    ]);
+    return {
+      heaviest: res?.heaviest[0] ?? null,
+      volume: res?.volume[0] ?? null,
+      oneRepMax: res?.oneRepMax[0] ?? null,
+    };
+  }
+
+  private shapePeriod(
+    raw: {
+      heaviest: PrRow | null;
+      volume: PrRow | null;
+      oneRepMax: PrRow | null;
+    },
+    unit: string,
+    range: PrRange | null,
+  ): PrPeriod {
+    return {
+      range,
+      heaviestSet: this.shapeHeaviest(raw.heaviest, unit),
+      highestVolumeSet: this.shapeVolume(raw.volume, unit),
+      bestOneRepMax: this.shapeOneRepMax(raw.oneRepMax, unit),
+    };
+  }
+
+  private shapeHeaviest(row: PrRow | null, unit: string): HeaviestPr | null {
+    if (!row) return null;
+    return {
+      weight: this.units.fromKg(row.sets.weightKg, unit),
+      reps: row.sets.reps,
+      unit,
+      date: row.date,
+    };
+  }
+
+  private shapeVolume(row: PrRow | null, unit: string): VolumePr | null {
+    if (!row) return null;
+    const weight = this.units.fromKg(row.sets.weightKg, unit);
+    return {
+      volume: round2(row.sets.reps * weight),
+      weight,
+      reps: row.sets.reps,
+      unit,
+      date: row.date,
+    };
+  }
+
+  private shapeOneRepMax(row: PrRow | null, unit: string): OneRepMaxPr | null {
+    if (!row) return null;
+    const weight = this.units.fromKg(row.sets.weightKg, unit);
+    return {
+      oneRepMax: epleyOneRepMax(weight, row.sets.reps),
+      weight,
+      reps: row.sets.reps,
+      unit,
+      date: row.date,
+    };
+  }
+
+  /** current - previous per metric. Null if either period has no data. */
+  private computeDeltas(
+    current: PrPeriod,
+    previous: PrPeriod,
+  ): PrDeltas | null {
+    if (
+      !current.heaviestSet ||
+      !current.highestVolumeSet ||
+      !current.bestOneRepMax ||
+      !previous.heaviestSet ||
+      !previous.highestVolumeSet ||
+      !previous.bestOneRepMax
+    ) {
+      return null;
+    }
+    return {
+      heaviestWeight: round2(
+        current.heaviestSet.weight - previous.heaviestSet.weight,
+      ),
+      highestVolume: round2(
+        current.highestVolumeSet.volume - previous.highestVolumeSet.volume,
+      ),
+      bestOneRepMax: round2(
+        current.bestOneRepMax.oneRepMax - previous.bestOneRepMax.oneRepMax,
+      ),
+    };
   }
 
   /** Normalize one entry: trim/lowercase name and convert every set's weight to kg. */
