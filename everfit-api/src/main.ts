@@ -13,6 +13,10 @@ async function bootstrap() {
   // Close Nest (and the Mongoose connection) cleanly on SIGTERM/SIGINT.
   app.enableShutdownHooks();
 
+  // Allow browser clients (coach web apps, the Swagger "Try it out" button) to
+  // call the API from another origin. Open in dev; lock to known origins in prod.
+  app.enableCors();
+
   // The global ValidationPipe + exception filter are registered as APP_PIPE /
   // APP_FILTER providers in AppModule so they apply consistently in tests too.
 
