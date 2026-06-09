@@ -181,5 +181,31 @@ describe('Workouts — POST /workouts (e2e)', () => {
       expect(second.body.entries[0]._id).toBe(first.body.entries[0]._id);
       expect(await model.countDocuments({})).toBe(1);
     });
+
+    it('survives a real race: N concurrent identical submits -> exactly one entry', async () => {
+      const payload = {
+        userId: USER_ID,
+        entries: [{ ...validEntry(), idempotencyKey: 'race-key-1' }],
+      };
+      const N = 10;
+
+      // Fire all submits at once — the unique partial index + E11000 catch is
+      // what makes only one win the insert; the rest dedup to it.
+      const responses = await Promise.all(
+        Array.from({ length: N }, () =>
+          request(app.getHttpServer()).post('/workouts').send(payload),
+        ),
+      );
+
+      responses.forEach((r) => expect(r.status).toBe(201));
+      const ids = responses.map((r) => r.body.entries[0]._id as string);
+      expect(new Set(ids).size).toBe(1); // everyone resolved to the same entry
+      expect(await model.countDocuments({})).toBe(1); // exactly one persisted
+      // Exactly one request performed the insert; the others deduplicated.
+      const inserts = responses.filter(
+        (r) => r.body.entries[0].deduplicated === false,
+      );
+      expect(inserts).toHaveLength(1);
+    });
   });
 });
