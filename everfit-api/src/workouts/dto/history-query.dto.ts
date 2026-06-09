@@ -1,6 +1,5 @@
 import { Transform, Type } from 'class-transformer';
 import {
-  IsDate,
   IsIn,
   IsInt,
   IsMongoId,
@@ -10,6 +9,7 @@ import {
   Max,
   Min,
 } from 'class-validator';
+import { IsUtcDate } from '../../common/is-utc-date.decorator';
 import { SUPPORTED_WEIGHT_UNITS } from '../../config/units.config';
 import { MUSCLE_GROUP_NAMES } from '../../config/muscle-groups.config';
 
@@ -28,13 +28,11 @@ export class HistoryQueryDto {
   exercise?: string;
 
   @IsOptional()
-  @Type(() => Date)
-  @IsDate()
+  @IsUtcDate()
   from?: Date;
 
   @IsOptional()
-  @Type(() => Date)
-  @IsDate()
+  @IsUtcDate()
   to?: Date;
 
   // Validated against the config map so it never drifts from the source of truth.

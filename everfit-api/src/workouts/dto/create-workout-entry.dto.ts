@@ -2,12 +2,12 @@ import { Type } from 'class-transformer';
 import {
   ArrayNotEmpty,
   IsArray,
-  IsDate,
   IsNotEmpty,
   IsOptional,
   IsString,
   ValidateNested,
 } from 'class-validator';
+import { IsUtcDate } from '../../common/is-utc-date.decorator';
 import { CreateWorkoutSetDto } from './create-workout-set.dto';
 
 /** A single exercise entry on a given date, with one or more sets. */
@@ -16,9 +16,9 @@ export class CreateWorkoutEntryDto {
   @IsNotEmpty()
   exerciseName: string;
 
-  // ISO string -> Date (transform); @IsDate rejects missing/invalid dates.
-  @Type(() => Date)
-  @IsDate()
+  // Accept only unambiguous UTC dates (date-only or datetime with Z/offset);
+  // an offset-less datetime is rejected (it would be parsed in server-local time).
+  @IsUtcDate()
   date: Date;
 
   @IsArray()

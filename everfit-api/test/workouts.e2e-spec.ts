@@ -122,6 +122,42 @@ describe('Workouts — POST /workouts (e2e)', () => {
     });
   });
 
+  describe('timezone handling — only unambiguous UTC dates are accepted', () => {
+    it('rejects an offset-less datetime (server-local-timezone trap) with 400', async () => {
+      await request(app.getHttpServer())
+        .post('/workouts')
+        .send({
+          userId: USER_ID,
+          entries: [{ ...validEntry(), date: '2026-06-01T10:00:00' }],
+        })
+        .expect(400);
+      expect(await model.countDocuments({})).toBe(0);
+    });
+
+    it('accepts a date-only value and stores it as UTC midnight', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/workouts')
+        .send({
+          userId: USER_ID,
+          entries: [{ ...validEntry(), date: '2026-06-05' }],
+        })
+        .expect(201);
+      expect(res.body.entries[0].date).toBe('2026-06-05T00:00:00.000Z');
+    });
+
+    it('accepts a datetime with a numeric offset, normalizing to UTC', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/workouts')
+        .send({
+          userId: USER_ID,
+          entries: [{ ...validEntry(), date: '2026-06-01T17:00:00+07:00' }],
+        })
+        .expect(201);
+      // 17:00 +07:00 == 10:00 UTC
+      expect(res.body.entries[0].date).toBe('2026-06-01T10:00:00.000Z');
+    });
+  });
+
   describe('idempotency', () => {
     it('returns the existing entry on a duplicate (userId, key) instead of inserting twice', async () => {
       const payload = {
