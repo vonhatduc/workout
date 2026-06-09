@@ -7,8 +7,8 @@ import { escapeRegex } from '../common/escape-regex.util';
 import { decodeCursor, encodeCursor } from '../common/cursor.util';
 import { epleyOneRepMax } from '../common/one-rep-max.util';
 import { WEIGHT_DECIMAL_PLACES } from '../config/units.config';
-import { PR_QUEUE } from '../queue/pr-queue.tokens';
-import type { PrComputeQueue } from '../queue/pr-queue.tokens';
+import { WORKOUT_WRITE_QUEUE } from '../queue/write-queue.tokens';
+import type { EntryFields, WriteQueue } from '../queue/write-queue.tokens';
 import { PrAggregatorService, PrRow, PrSet } from './pr-aggregator.service';
 import { PersonalRecordRepository } from './personal-record.repository';
 import { CreateWorkoutsDto } from './dto/create-workouts.dto';
@@ -20,28 +20,10 @@ import {
   WorkoutEntryDocument,
 } from './schemas/workout-entry.schema';
 
-/** Entry fields built server-side, minus userId/idempotencyKey (those come from context). */
-interface EntryFields {
-  exerciseName: string;
-  exerciseNameLower: string;
-  date: Date;
-  sets: { reps: number; weight: number; unit: string; weightKg: number }[];
-}
-
-interface PreparedEntry {
-  index: number;
-  fields: EntryFields;
-  key?: string;
-}
-
-interface EntryResult {
-  doc: WorkoutEntryDocument;
-  deduplicated: boolean;
-}
-
-export interface CreateWorkoutsResult {
-  count: number;
-  entries: Record<string, unknown>[];
+/** Response to an accepted (async) write. The entries are persisted by a worker. */
+export interface AcceptedWorkoutsResult {
+  accepted: number;
+  entries: { _id: string; exerciseName: string; status: 'accepted' }[];
 }
 
 export interface HistoryResult {
@@ -103,73 +85,32 @@ export class WorkoutsService {
     private readonly exercises: ExercisesService,
     private readonly aggregator: PrAggregatorService,
     private readonly prRepo: PersonalRecordRepository,
-    @Inject(PR_QUEUE) private readonly prQueue: PrComputeQueue,
+    @Inject(WORKOUT_WRITE_QUEUE) private readonly writeQueue: WriteQueue,
   ) {}
 
-  async create(dto: CreateWorkoutsDto): Promise<CreateWorkoutsResult> {
-    const userId = new Types.ObjectId(dto.userId);
-
-    const prepared: PreparedEntry[] = dto.entries.map((entry, index) => ({
-      index,
+  /**
+   * Accept one or many entries for async persistence. We validate + normalize to kg
+   * + pre-generate each entry's _id here (so the 202 can return ids), then hand the
+   * batch to the write queue. A worker persists it (and refreshes the PR read-model);
+   * the entries become visible via GET history shortly after — eventual consistency.
+   */
+  async create(dto: CreateWorkoutsDto): Promise<AcceptedWorkoutsResult> {
+    const entries = dto.entries.map((entry) => ({
+      id: new Types.ObjectId().toHexString(),
       fields: this.buildFields(entry),
       key: entry.idempotencyKey,
     }));
 
-    const results: EntryResult[] = new Array<EntryResult>(prepared.length);
-
-    // Keyless entries: one bulk round-trip, all newly created.
-    const keyless = prepared.filter((p) => !p.key);
-    if (keyless.length > 0) {
-      const inserted = await this.model.insertMany(
-        keyless.map((p) => ({ ...p.fields, userId })),
-        { ordered: false },
-      );
-      keyless.forEach((p, i) => {
-        results[p.index] = { doc: inserted[i], deduplicated: false };
-      });
-    }
-
-    // Keyed entries: concurrent idempotent upserts.
-    const keyed = prepared.filter((p): p is PreparedEntry & { key: string } =>
-      Boolean(p.key),
-    );
-    await Promise.all(
-      keyed.map(async (p) => {
-        results[p.index] = await this.upsertIdempotent(userId, p.key, p.fields);
-      }),
-    );
-
-    // Fire-and-forget: refresh the PR read-model for each exercise just written.
-    // De-dupe within the request; enqueue failures must not fail the write.
-    await this.enqueuePrRefresh(
-      dto.userId,
-      prepared.map((p) => p.fields.exerciseNameLower),
-    );
+    await this.writeQueue.enqueue({ userId: dto.userId, entries });
 
     return {
-      count: results.length,
-      entries: results.map((r) => ({
-        ...r.doc.toJSON(),
-        deduplicated: r.deduplicated,
+      accepted: entries.length,
+      entries: entries.map((e) => ({
+        _id: e.id,
+        exerciseName: e.fields.exerciseName,
+        status: 'accepted',
       })),
     };
-  }
-
-  /** Enqueue one PR-precompute job per distinct exercise touched by a write. */
-  private async enqueuePrRefresh(
-    userId: string,
-    exerciseLowers: string[],
-  ): Promise<void> {
-    const distinct = [...new Set(exerciseLowers)];
-    try {
-      await Promise.all(
-        distinct.map((exerciseNameLower) =>
-          this.prQueue.enqueue({ userId, exerciseNameLower }),
-        ),
-      );
-    } catch {
-      // Read-model is an optimization; a queue hiccup must not break logging.
-    }
   }
 
   /**
@@ -430,49 +371,5 @@ export class WorkoutsService {
         weightKg: this.units.toKg(s.weight, s.unit), // normalized
       })),
     };
-  }
-
-  /**
-   * Insert-or-return for a (userId, key) pair. The unique-partial index is the real
-   * guard; the upsert + duplicate-key catch makes duplicate/concurrent submits return
-   * the existing entry instead of creating a duplicate or erroring.
-   */
-  private async upsertIdempotent(
-    userId: Types.ObjectId,
-    key: string,
-    fields: EntryFields,
-  ): Promise<EntryResult> {
-    try {
-      const res = await this.model.findOneAndUpdate(
-        { userId, idempotencyKey: key },
-        { $setOnInsert: fields }, // fields exclude userId/key -> no path conflict on insert
-        {
-          upsert: true,
-          returnDocument: 'after',
-          includeResultMetadata: true,
-        },
-      );
-      // `upserted` is set only when this call performed the insert.
-      const deduplicated = !res.lastErrorObject?.upserted;
-      return { doc: res.value as WorkoutEntryDocument, deduplicated };
-    } catch (err: unknown) {
-      if (this.isDuplicateKeyError(err)) {
-        // Lost a concurrent race — the winner's entry already exists.
-        const existing = await this.model.findOne({
-          userId,
-          idempotencyKey: key,
-        });
-        return { doc: existing as WorkoutEntryDocument, deduplicated: true };
-      }
-      throw err;
-    }
-  }
-
-  private isDuplicateKeyError(err: unknown): boolean {
-    return (
-      typeof err === 'object' &&
-      err !== null &&
-      (err as { code?: number }).code === 11000
-    );
   }
 }

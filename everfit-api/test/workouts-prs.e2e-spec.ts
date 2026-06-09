@@ -16,11 +16,12 @@ describe('Workouts — GET /workouts/prs (e2e)', () => {
   let mongod: MongoMemoryServer;
   let model: Model<WorkoutEntry>;
 
+  // POST is async (202); the inline executor persists synchronously under test.
   const post = (entries: unknown[]) =>
     request(app.getHttpServer())
       .post('/workouts')
       .send({ userId: USER_ID, entries })
-      .expect(201);
+      .expect(202);
 
   const prs = (query: Record<string, unknown>) =>
     request(app.getHttpServer()).get('/workouts/prs').query(query);
@@ -200,7 +201,7 @@ describe('Workouts — GET /workouts/prs (e2e)', () => {
           userId: OTHER_USER,
           entries: [bench('2026-06-05T00:00:00.000Z', 5, 200)],
         })
-        .expect(201);
+        .expect(202);
 
       const res = await prs({
         userId: USER_ID,

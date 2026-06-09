@@ -17,10 +17,15 @@ const validEntry = () => ({
   sets: [{ reps: 5, weight: 100, unit: 'kg' }],
 });
 
-describe('Workouts — POST /workouts (e2e)', () => {
+// POST is async: 202 + assigned ids. Under test the queue is disabled, so the
+// inline executor persists synchronously — we verify the stored result in Mongo.
+describe('Workouts — POST /workouts (e2e, async accept)', () => {
   let app: INestApplication<App>;
   let mongod: MongoMemoryServer;
   let model: Model<WorkoutEntry>;
+
+  const findOne = (exerciseNameLower: string): Promise<any> =>
+    model.findOne({ exerciseNameLower }).lean().exec();
 
   beforeAll(async () => {
     mongod = await MongoMemoryServer.create();
@@ -45,8 +50,8 @@ describe('Workouts — POST /workouts (e2e)', () => {
     await mongod.stop();
   });
 
-  describe('valid bulk logging + normalization', () => {
-    it('inserts many entries in one request and normalizes weight to kg', async () => {
+  describe('valid bulk accept + normalization', () => {
+    it('accepts many entries (202) and the worker normalizes weight to kg', async () => {
       const res = await request(app.getHttpServer())
         .post('/workouts')
         .send({
@@ -60,27 +65,29 @@ describe('Workouts — POST /workouts (e2e)', () => {
             },
           ],
         })
-        .expect(201);
+        .expect(202);
 
-      expect(res.body.count).toBe(2);
+      // 202 returns the assigned ids + accepted status (not the persisted body).
+      expect(res.body.accepted).toBe(2);
       expect(res.body.entries).toHaveLength(2);
-      expect(res.body.entries.every((e: any) => e.deduplicated === false)).toBe(
+      expect(res.body.entries.every((e: any) => e.status === 'accepted')).toBe(
         true,
       );
-      // kg stays as-is; 225 lb -> 102.06 kg (2dp)
-      expect(res.body.entries[0].sets[0].weightKg).toBe(100);
-      expect(res.body.entries[1].sets[0].weightKg).toBe(102.06);
-      // original value+unit preserved
-      expect(res.body.entries[1].sets[0].weight).toBe(225);
-      expect(res.body.entries[1].sets[0].unit).toBe('lb');
-      // normalized lowercase name stored
-      expect(res.body.entries[1].exerciseNameLower).toBe('deadlift');
+      expect(typeof res.body.entries[0]._id).toBe('string');
 
+      // Persisted by the worker — verify normalization in the database.
       expect(await model.countDocuments({})).toBe(2);
+      const bench = await findOne('bench press');
+      expect(bench.sets[0].weightKg).toBe(100);
+      const deadlift = await findOne('deadlift');
+      // 225 lb -> 102.06 kg (2dp); original value + unit preserved.
+      expect(deadlift.sets[0].weightKg).toBe(102.06);
+      expect(deadlift.sets[0].weight).toBe(225);
+      expect(deadlift.sets[0].unit).toBe('lb');
     });
   });
 
-  describe('validation rejects bad payloads (400)', () => {
+  describe('validation rejects bad payloads (400) — before accepting', () => {
     const cases: Record<string, unknown> = {
       'empty sets': { ...validEntry(), sets: [] },
       'zero reps': {
@@ -135,50 +142,47 @@ describe('Workouts — POST /workouts (e2e)', () => {
     });
 
     it('accepts a date-only value and stores it as UTC midnight', async () => {
-      const res = await request(app.getHttpServer())
+      await request(app.getHttpServer())
         .post('/workouts')
         .send({
           userId: USER_ID,
           entries: [{ ...validEntry(), date: '2026-06-05' }],
         })
-        .expect(201);
-      expect(res.body.entries[0].date).toBe('2026-06-05T00:00:00.000Z');
+        .expect(202);
+      const doc = await findOne('bench press');
+      expect(new Date(doc.date).toISOString()).toBe('2026-06-05T00:00:00.000Z');
     });
 
     it('accepts a datetime with a numeric offset, normalizing to UTC', async () => {
-      const res = await request(app.getHttpServer())
+      await request(app.getHttpServer())
         .post('/workouts')
         .send({
           userId: USER_ID,
           entries: [{ ...validEntry(), date: '2026-06-01T17:00:00+07:00' }],
         })
-        .expect(201);
+        .expect(202);
       // 17:00 +07:00 == 10:00 UTC
-      expect(res.body.entries[0].date).toBe('2026-06-01T10:00:00.000Z');
+      const doc = await findOne('bench press');
+      expect(new Date(doc.date).toISOString()).toBe('2026-06-01T10:00:00.000Z');
     });
   });
 
   describe('idempotency', () => {
-    it('returns the existing entry on a duplicate (userId, key) instead of inserting twice', async () => {
+    it('persists only one entry for a duplicate (userId, key)', async () => {
       const payload = {
         userId: USER_ID,
         entries: [{ ...validEntry(), idempotencyKey: 'client-uuid-1' }],
       };
 
-      const first = await request(app.getHttpServer())
+      await request(app.getHttpServer())
         .post('/workouts')
         .send(payload)
-        .expect(201);
-      expect(first.body.entries[0].deduplicated).toBe(false);
-
-      const second = await request(app.getHttpServer())
+        .expect(202);
+      await request(app.getHttpServer())
         .post('/workouts')
         .send(payload)
-        .expect(201);
-      expect(second.body.entries[0].deduplicated).toBe(true);
+        .expect(202);
 
-      // same document returned, and only one persisted
-      expect(second.body.entries[0]._id).toBe(first.body.entries[0]._id);
       expect(await model.countDocuments({})).toBe(1);
     });
 
@@ -189,23 +193,16 @@ describe('Workouts — POST /workouts (e2e)', () => {
       };
       const N = 10;
 
-      // Fire all submits at once — the unique partial index + E11000 catch is
-      // what makes only one win the insert; the rest dedup to it.
+      // Fire all submits at once — the unique partial index + E11000 catch in the
+      // write handler is what keeps only one entry despite the concurrent upserts.
       const responses = await Promise.all(
         Array.from({ length: N }, () =>
           request(app.getHttpServer()).post('/workouts').send(payload),
         ),
       );
 
-      responses.forEach((r) => expect(r.status).toBe(201));
-      const ids = responses.map((r) => r.body.entries[0]._id as string);
-      expect(new Set(ids).size).toBe(1); // everyone resolved to the same entry
+      responses.forEach((r) => expect(r.status).toBe(202));
       expect(await model.countDocuments({})).toBe(1); // exactly one persisted
-      // Exactly one request performed the insert; the others deduplicated.
-      const inserts = responses.filter(
-        (r) => r.body.entries[0].deduplicated === false,
-      );
-      expect(inserts).toHaveLength(1);
     });
   });
 });

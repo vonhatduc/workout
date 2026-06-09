@@ -15,44 +15,33 @@ The app lives in [`everfit-api/`](everfit-api/).
 ## Architecture overview
 
 ```
-                        ┌─────────────────────────────────────────────┐
-   HTTP (coach app /    │                NestJS app                    │
-   Swagger UI)          │                                              │
-        │               │  ValidationPipe ──► Controller ──► Service   │
-        ▼               │   (DTO @ boundary)        │                  │
-  ┌───────────┐         │                           ▼                  │
-  │  Requests │────────►│  ┌────────────────────────────────────────┐ │
-  └───────────┘         │  │ WorkoutsService                        │ │
-        ▲               │  │  • create()  normalize → kg            │ │
-        │               │  │  • findHistory()  cursor pagination    │ │
-   one error            │  │  • getPersonalRecords()                │ │
-   envelope             │  └───────┬───────────────┬────────────────┘ │
-   (AllExceptionsFilter)│          │ write          │ read PRs         │
-        │               │          ▼                ▼                  │
-        │               │   enqueue job      read-model (O(1))         │
-        └───────────────│          │           ▲   │ fallback live     │
-                        │          │           │   ▼                   │
-                        │   ┌──────▼──────┐    │  $facet aggregation   │
-                        │   │  PR_QUEUE   │    │   (PrAggregator)       │
-                        │   └──────┬──────┘    │                       │
-                        └──────────┼───────────┼───────────────────────┘
-                                   ▼           │
-                          ┌─────────────┐      │
-                          │   Redis     │      │   ┌──────────────────┐
-                          │  (BullMQ)   │      └───│     MongoDB      │
-                          └──────┬──────┘          │  workouts        │
-                                 │  worker         │  personal_records│
-                                 └────────────────►│  (read-model)    │
-                                  recompute+upsert └──────────────────┘
+  POST /workouts                 GET history / prs
+  (validate + normalize          (read path)
+   + assign id)                        │
+        │  202 Accepted                ▼
+        ▼                       WorkoutsService
+   WRITE_QUEUE ──► Redis ──► WriteProcessor          findHistory (cursor)
+                              │ persist (Mongo)      getPersonalRecords:
+                              │ then enqueue ───┐       read-model (O(1))
+                              ▼                 │       └ fallback live $facet
+                          MongoDB               ▼
+                          workouts          PR_QUEUE ──► Redis ──► PrComputeProcessor
+                                                                    │ $facet recompute
+                                                                    ▼
+                                                            personal_records (read-model)
 ```
 
+Both the **write** and the **PR precompute** go through BullMQ:
+- `POST` validates + normalizes + assigns an id, then **accepts onto `WRITE_QUEUE`** and returns
+  **202**. A worker persists to `workouts` and triggers PR precompute. (Under test / `QUEUE_ENABLED=
+  false`, an **inline executor** persists synchronously instead — no Redis needed, read-after-write holds.)
+- The PR worker recomputes all-time PRs into `personal_records`, so the common all-time PR query is
+  **O(1)** (falls back to the live `$facet` when the read-model isn't filled yet).
+
 - **One concern per module**: `units` (weight conversion registry), `exercises`
-  (muscle-group config), `workouts` (the three features), `queue` (PR precompute),
-  `health`. Business logic never reads `process.env` — all config flows through
-  `ConfigService`.
-- **Read-model**: every write enqueues a job; a worker recomputes all-time PRs into
-  `personal_records`, so the common all-time PR query is O(1) (falls back to the live
-  aggregation when the read-model isn't filled yet).
+  (muscle-group config), `workouts` (the three features), `queue` (write + PR precompute),
+  `health`. Business logic never reads `process.env` — all config flows through `ConfigService`.
+- **Every failure** returns one envelope via `AllExceptionsFilter` (validation 400 is synchronous).
 
 ---
 
@@ -104,7 +93,11 @@ Redis needed), set `QUEUE_ENABLED=false` — PRs then always compute live.
 All times are **UTC, ISO-8601**. Weights are stored normalized to **kg**; the original
 value + unit are preserved. See [error codes](#error-codes) for the failure shape.
 
-### `POST /workouts` — log one or many entries (bulk)
+### `POST /workouts` — accept one or many entries (bulk, **async**)
+
+Validated and normalized at the boundary, then **accepted onto a queue**: the response is
+**`202 Accepted`** with the assigned ids; a worker persists the entries (and refreshes the PR
+read-model). They become visible via `GET /workouts/history` shortly after — **eventual consistency**.
 
 ```jsonc
 // Request
@@ -119,17 +112,17 @@ value + unit are preserved. See [error codes](#error-codes) for the failure shap
     }
   ]
 }
-// 201
+// 202 Accepted
 {
-  "count": 1,
-  "entries": [{
-    "userId": "665f...011", "exerciseName": "Bench Press", "exerciseNameLower": "bench press",
-    "date": "2026-06-09T00:00:00.000Z",
-    "sets": [{ "reps": 5, "weight": 100, "unit": "kg", "weightKg": 100, "_id": "..." }],
-    "deduplicated": false                        // true if an idempotency-key match returned the existing entry
-  }]
+  "accepted": 1,
+  "entries": [
+    { "_id": "6a27...db", "exerciseName": "Bench Press", "status": "accepted" }
+  ]
 }
 ```
+
+Validation errors still return **`400` synchronously** (before anything is accepted). Idempotency
+and the kg normalization happen on the persist path; check the stored result via `GET history`.
 
 ### `GET /workouts/history` — browse with filters + cursor pagination
 
@@ -241,6 +234,14 @@ Maintained asynchronously by the PR-compute worker so the all-time PR query is O
 
 ## Trade-offs & what I'd change at scale
 
+**Async writes (202 + eventual consistency).** `POST` validates + normalizes synchronously, then
+accepts the batch onto a queue and returns `202` with the assigned ids; a worker persists. This
+decouples write load from the request and absorbs bursts. Trade-off: a just-accepted entry is not
+instantly readable (it appears within ~one worker cycle), and the client gets ids rather than the
+persisted body. For a cheap indexed insert this is a deliberate scalability choice, not a latency
+win per request — for a simpler contract, the persist handler can also be called inline (it already
+is, under `QUEUE_ENABLED=false`).
+
 **Timezone.** The API contract is **UTC, ISO-8601**. A datetime *without* an offset is
 **rejected** (it would otherwise be parsed in the server's local timezone — different
 instant on host vs Docker vs CI). Clients send date-only (`YYYY-MM-DD`, treated as UTC
@@ -264,11 +265,11 @@ stateless app tier is):
 5. **Backpressure** — gateway rate-limits per coach; cap bulk payload size.
 6. **Observability** — structured pino logs (per-request id) + p99 metrics + tracing.
 
-**Queue, then microservices.** The PR precompute already runs through BullMQ. The next
-step at scale is a queue for write-buffering and an **insights** worker (each insight type
-a consumer = the plugin pattern). Splitting into microservices (separate Ingestion / Query
-/ Insights services) comes only when their scaling profiles diverge — the current module
-seams (`workouts`, `queue`, `units`, `exercises`) map directly onto those future services.
+**Queue, then microservices.** Both writes and PR precompute already run through BullMQ. The next
+step at scale is an **insights** worker (each insight type a consumer = the plugin pattern).
+Splitting into microservices (separate Ingestion / Query / Insights services) comes only when their
+scaling profiles diverge — the current module seams (`workouts`, `queue`, `units`, `exercises`) map
+directly onto those future services.
 
 ---
 

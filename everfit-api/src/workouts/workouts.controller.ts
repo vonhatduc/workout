@@ -1,4 +1,12 @@
-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CreateWorkoutsDto } from './dto/create-workouts.dto';
 import { HistoryQueryDto } from './dto/history-query.dto';
@@ -10,10 +18,14 @@ import { WorkoutsService } from './workouts.service';
 export class WorkoutsController {
   constructor(private readonly workouts: WorkoutsService) {}
 
-  /** Log one or many workout entries (bulk). Returns each entry + a `deduplicated` flag. */
+  /**
+   * Accept one or many workout entries (bulk). Returns 202 with the assigned ids;
+   * a worker persists them asynchronously (visible via GET history shortly after).
+   */
   @Post()
+  @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({
-    summary: 'Log one or many workout entries (bulk), normalized to kg',
+    summary: 'Accept workout entries (async, normalized to kg) — returns 202',
   })
   create(@Body() dto: CreateWorkoutsDto) {
     return this.workouts.create(dto);

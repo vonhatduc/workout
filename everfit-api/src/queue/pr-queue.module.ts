@@ -3,9 +3,13 @@ import { DynamicModule, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrSharedModule } from '../workouts/pr-shared.module';
 import { BullPrQueue } from './bull-pr.queue';
+import { BullWriteQueue } from './bull-write.queue';
+import { InlineWriteQueue } from './inline-write.queue';
 import { NoopPrQueue } from './noop-pr.queue';
 import { PrComputeProcessor } from './pr-compute.processor';
+import { WriteProcessor } from './write.processor';
 import { PR_QUEUE, PR_QUEUE_NAME } from './pr-queue.tokens';
+import { WORKOUT_WRITE_QUEUE, WRITE_QUEUE_NAME } from './write-queue.tokens';
 
 /** Mirror of configuration.ts so the module wiring matches the runtime flag. */
 function queueEnabled(): boolean {
@@ -16,9 +20,13 @@ function queueEnabled(): boolean {
 }
 
 /**
- * Provides the PR_QUEUE producer. When enabled, wires BullMQ (connection +
- * 'pr-compute' queue + worker); when disabled, binds a No-op so nothing touches
- * Redis. `forRoot()` decides at boot from the QUEUE_ENABLED / NODE_ENV flag.
+ * Provides the queue producers used by WorkoutsService:
+ *  - WORKOUT_WRITE_QUEUE: accepts writes (POST returns 202; worker persists).
+ *  - PR_QUEUE: precomputes the personal-records read-model.
+ *
+ * Enabled (prod/dev): real BullMQ queues + workers. Disabled (test / QUEUE_ENABLED
+ * =false): the write producer persists INLINE (synchronously, no Redis) and the PR
+ * producer is a No-op — so the suite runs without Redis and read-after-write holds.
  */
 @Module({})
 export class PrQueueModule {
@@ -26,8 +34,12 @@ export class PrQueueModule {
     if (!queueEnabled()) {
       return {
         module: PrQueueModule,
-        providers: [{ provide: PR_QUEUE, useClass: NoopPrQueue }],
-        exports: [PR_QUEUE],
+        imports: [PrSharedModule],
+        providers: [
+          { provide: PR_QUEUE, useClass: NoopPrQueue },
+          { provide: WORKOUT_WRITE_QUEUE, useClass: InlineWriteQueue },
+        ],
+        exports: [PR_QUEUE, WORKOUT_WRITE_QUEUE],
       };
     }
 
@@ -44,13 +56,16 @@ export class PrQueueModule {
           }),
         }),
         BullModule.registerQueue({ name: PR_QUEUE_NAME }),
+        BullModule.registerQueue({ name: WRITE_QUEUE_NAME }),
         PrSharedModule,
       ],
       providers: [
         PrComputeProcessor,
+        WriteProcessor,
         { provide: PR_QUEUE, useClass: BullPrQueue },
+        { provide: WORKOUT_WRITE_QUEUE, useClass: BullWriteQueue },
       ],
-      exports: [PR_QUEUE],
+      exports: [PR_QUEUE, WORKOUT_WRITE_QUEUE],
     };
   }
 }

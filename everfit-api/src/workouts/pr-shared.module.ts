@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { PrAggregatorService } from './pr-aggregator.service';
 import { PersonalRecordRepository } from './personal-record.repository';
+import { WorkoutWriteHandler } from './workout-write.handler';
 import {
   PersonalRecord,
   PersonalRecordSchema,
@@ -13,9 +14,9 @@ import {
 
 /**
  * Redis-free building blocks shared by the live read path (WorkoutsService) and
- * the async worker (PrComputeProcessor): the PR aggregation + the read-model repo.
- * Kept separate so the worker can reuse them without importing WorkoutsModule
- * (which would create a cycle via the queue producer).
+ * the async workers: the PR aggregation, the read-model repo, and the write
+ * persistence handler. Kept separate so the workers can reuse them without
+ * importing WorkoutsModule (which would create a cycle via the queue producers).
  */
 @Module({
   imports: [
@@ -24,7 +25,16 @@ import {
       { name: PersonalRecord.name, schema: PersonalRecordSchema },
     ]),
   ],
-  providers: [PrAggregatorService, PersonalRecordRepository],
-  exports: [PrAggregatorService, PersonalRecordRepository, MongooseModule],
+  providers: [
+    PrAggregatorService,
+    PersonalRecordRepository,
+    WorkoutWriteHandler,
+  ],
+  exports: [
+    PrAggregatorService,
+    PersonalRecordRepository,
+    WorkoutWriteHandler,
+    MongooseModule,
+  ],
 })
 export class PrSharedModule {}
