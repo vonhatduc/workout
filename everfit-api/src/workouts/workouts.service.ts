@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, QueryFilter, Types } from 'mongoose';
 import { UnitsService } from '../units/units.service';
@@ -7,6 +7,10 @@ import { escapeRegex } from '../common/escape-regex.util';
 import { decodeCursor, encodeCursor } from '../common/cursor.util';
 import { epleyOneRepMax } from '../common/one-rep-max.util';
 import { WEIGHT_DECIMAL_PLACES } from '../config/units.config';
+import { PR_QUEUE } from '../queue/pr-queue.tokens';
+import type { PrComputeQueue } from '../queue/pr-queue.tokens';
+import { PrAggregatorService, PrRow, PrSet } from './pr-aggregator.service';
+import { PersonalRecordRepository } from './personal-record.repository';
 import { CreateWorkoutsDto } from './dto/create-workouts.dto';
 import { CreateWorkoutEntryDto } from './dto/create-workout-entry.dto';
 import { HistoryQueryDto } from './dto/history-query.dto';
@@ -45,12 +49,6 @@ export interface HistoryResult {
   count: number;
   nextCursor: string | null;
   message?: string;
-}
-
-/** One unwound set with its parent entry date, as returned by the PR aggregation. */
-interface PrRow {
-  date: Date;
-  sets: { reps: number; weight: number; unit: string; weightKg: number };
 }
 
 interface HeaviestPr {
@@ -103,6 +101,9 @@ export class WorkoutsService {
     private readonly model: Model<WorkoutEntryDocument>,
     private readonly units: UnitsService,
     private readonly exercises: ExercisesService,
+    private readonly aggregator: PrAggregatorService,
+    private readonly prRepo: PersonalRecordRepository,
+    @Inject(PR_QUEUE) private readonly prQueue: PrComputeQueue,
   ) {}
 
   async create(dto: CreateWorkoutsDto): Promise<CreateWorkoutsResult> {
@@ -138,6 +139,13 @@ export class WorkoutsService {
       }),
     );
 
+    // Fire-and-forget: refresh the PR read-model for each exercise just written.
+    // De-dupe within the request; enqueue failures must not fail the write.
+    await this.enqueuePrRefresh(
+      dto.userId,
+      prepared.map((p) => p.fields.exerciseNameLower),
+    );
+
     return {
       count: results.length,
       entries: results.map((r) => ({
@@ -145,6 +153,23 @@ export class WorkoutsService {
         deduplicated: r.deduplicated,
       })),
     };
+  }
+
+  /** Enqueue one PR-precompute job per distinct exercise touched by a write. */
+  private async enqueuePrRefresh(
+    userId: string,
+    exerciseLowers: string[],
+  ): Promise<void> {
+    const distinct = [...new Set(exerciseLowers)];
+    try {
+      await Promise.all(
+        distinct.map((exerciseNameLower) =>
+          this.prQueue.enqueue({ userId, exerciseNameLower }),
+        ),
+      );
+    } catch {
+      // Read-model is an optimization; a queue hiccup must not break logging.
+    }
   }
 
   /**
@@ -256,16 +281,31 @@ export class WorkoutsService {
     const userId = new Types.ObjectId(query.userId);
     const exerciseNameLower = query.exercise.trim().toLowerCase();
 
-    const currentMatch: Record<string, unknown> = { userId, exerciseNameLower };
-    if (query.from || query.to) {
-      const range: { $gte?: Date; $lte?: Date } = {};
-      if (query.from) range.$gte = query.from;
-      if (query.to) range.$lte = query.to;
-      currentMatch.date = range;
+    const hasRange = Boolean(query.from || query.to);
+
+    // All-time query (no range): prefer the precomputed read-model (O(1)); fall
+    // back to the live aggregation if the worker hasn't filled it yet. Ranged
+    // queries always run live — the read-model only holds all-time PRs.
+    let currentPrs: PrSet | null = null;
+    if (!hasRange) {
+      currentPrs = await this.prRepo.findPrs(userId, exerciseNameLower);
+    }
+    if (!currentPrs) {
+      const currentMatch: Record<string, unknown> = {
+        userId,
+        exerciseNameLower,
+      };
+      if (query.from || query.to) {
+        const range: { $gte?: Date; $lte?: Date } = {};
+        if (query.from) range.$gte = query.from;
+        if (query.to) range.$lte = query.to;
+        currentMatch.date = range;
+      }
+      currentPrs = await this.aggregator.computePRs(currentMatch);
     }
 
     const current = this.shapePeriod(
-      await this.computePRs(currentMatch),
+      currentPrs,
       unit,
       query.from && query.to ? { from: query.from, to: query.to } : null,
     );
@@ -286,7 +326,7 @@ export class WorkoutsService {
       const span = query.to.getTime() - query.from.getTime();
       const prevFrom = new Date(query.from.getTime() - span);
       const previous = this.shapePeriod(
-        await this.computePRs({
+        await this.aggregator.computePRs({
           userId,
           exerciseNameLower,
           date: { $gte: prevFrom, $lt: query.from },
@@ -301,54 +341,8 @@ export class WorkoutsService {
     return result;
   }
 
-  /** Run the $facet aggregation; returns the top set per metric (or null). */
-  private async computePRs(match: Record<string, unknown>): Promise<{
-    heaviest: PrRow | null;
-    volume: PrRow | null;
-    oneRepMax: PrRow | null;
-  }> {
-    const [res] = await this.model.aggregate<{
-      heaviest: PrRow[];
-      volume: PrRow[];
-      oneRepMax: PrRow[];
-    }>([
-      { $match: match },
-      { $unwind: '$sets' },
-      {
-        $addFields: {
-          _w: '$sets.weightKg',
-          _vol: { $multiply: ['$sets.reps', '$sets.weightKg'] },
-          _orm: {
-            $multiply: [
-              '$sets.weightKg',
-              { $add: [1, { $divide: ['$sets.reps', 30] }] },
-            ],
-          },
-        },
-      },
-      {
-        // One branch per metric. Sort metric desc, then earliest date, then _id
-        // for a deterministic, "first achieved" winner.
-        $facet: {
-          heaviest: [{ $sort: { _w: -1, date: 1, _id: 1 } }, { $limit: 1 }],
-          volume: [{ $sort: { _vol: -1, date: 1, _id: 1 } }, { $limit: 1 }],
-          oneRepMax: [{ $sort: { _orm: -1, date: 1, _id: 1 } }, { $limit: 1 }],
-        },
-      },
-    ]);
-    return {
-      heaviest: res?.heaviest[0] ?? null,
-      volume: res?.volume[0] ?? null,
-      oneRepMax: res?.oneRepMax[0] ?? null,
-    };
-  }
-
   private shapePeriod(
-    raw: {
-      heaviest: PrRow | null;
-      volume: PrRow | null;
-      oneRepMax: PrRow | null;
-    },
+    raw: PrSet,
     unit: string,
     range: PrRange | null,
   ): PrPeriod {

@@ -16,9 +16,11 @@ services:
     environment:
       NODE_ENV: development
       PORT: 3000
-      # Inside the compose network the DB is reachable at the `mongo` service host
-      # (overrides the localhost value from .env).
+      # Inside the compose network the DB/Redis are reachable at the service host
+      # names (overrides the localhost values from .env).
       MONGODB_URI: mongodb://mongo:27017/everfit
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
     ports:
       - '3000:3000'
     # Bind-mount source for hot reload. node_modules stays from the image because
@@ -30,6 +32,8 @@ services:
     depends_on:
       mongo:
         condition: service_started
+      redis:
+        condition: service_started
 
   mongo:
     image: mongo:7
@@ -38,6 +42,13 @@ services:
       - '27017:27017'
     volumes:
       - mongo-data:/data/db # named volume so data survives `compose down`
+
+  # Backs the BullMQ PR-precompute queue.
+  redis:
+    image: redis:7-alpine
+    container_name: everfit-redis
+    ports:
+      - '6379:6379'
 
 volumes:
   mongo-data:
